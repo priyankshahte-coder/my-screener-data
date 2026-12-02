@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """
-My Screener — Automated US Stock 14-Period Wilder's RSI History Generator
-Fetches all common stocks on NYSE, NASDAQ, and AMEX, downloads 15 months of
-historical daily OHLCV prices via yfinance, calculates exact Wilder's 14-RSI
-(matching TradingView ta.rsi(close, 14)) on Daily and Weekly (W-FRI) timeframes,
-and outputs history.json for the last 9 months across all 6 RSI scans.
+My Screener — Automated US & Indian Stock 14-Period Wilder's RSI History Generator
+- US Market (NYSE, NASDAQ, AMEX) -> outputs history.json
+- Indian Market (NSE & BSE) -> outputs history_india.json
+Calculates exact Wilder's 14-RSI (matching TradingView ta.rsi(close, 14)) on
+Daily and Weekly (W-FRI) timeframes across the last 9 months for all 6 scans.
 """
 
-import io
 import json
-import math
+import sys
 import time
 from datetime import datetime, timezone
 import numpy as np
@@ -48,30 +47,46 @@ def normalize_sector(raw_sector: str) -> str:
     return SECTOR_MAP.get(raw_sector, raw_sector)
 
 
-def classify_market_cap(mcap: float) -> str:
-    if mcap >= 10_000_000_000:
-        return "Largecap"
-    elif mcap >= 2_000_000_000:
-        return "Midcap"
-    return "Smallcap"
+def classify_market_cap(mcap: float, market: str) -> str:
+    if market == "india":
+        # INR thresholds: Largecap >= 20,000 Cr, Midcap 5,000 - 20,000 Cr, Smallcap < 5,000 Cr
+        if mcap >= 200_000_000_000:
+            return "Largecap"
+        elif mcap >= 50_000_000_000:
+            return "Midcap"
+        return "Smallcap"
+    else:
+        # USD thresholds: Largecap >= $10B, Midcap $2B - $10B, Smallcap < $2B
+        if mcap >= 10_000_000_000:
+            return "Largecap"
+        elif mcap >= 2_000_000_000:
+            return "Midcap"
+        return "Smallcap"
 
 
-def fetch_us_stock_metadata() -> pd.DataFrame:
-    """
-    Pulls all common stocks on NYSE, NASDAQ, and AMEX with official name,
-    exchange, sector, and market cap in a single fast request.
-    """
-    url = "https://scanner.tradingview.com/america/scan"
+def fetch_stock_metadata(market: str) -> pd.DataFrame:
+    """Pulls common stocks for either 'america' (US) or 'india' (NSE/BSE)."""
+    if market == "india":
+        url = "https://scanner.tradingview.com/india/scan"
+        exchanges = ["NSE", "BSE"]
+        min_close = 5.0
+        min_mcap = 1_000_000_000  # Rs 100 Cr minimum for clean liquid universe
+    else:
+        url = "https://scanner.tradingview.com/america/scan"
+        exchanges = ["NYSE", "NASDAQ", "AMEX"]
+        min_close = 1.0
+        min_mcap = 50_000_000  # $50M minimum
+
     payload = {
         "filter": [
-            {"left": "exchange", "operation": "in_range", "right": ["NYSE", "NASDAQ", "AMEX"]},
+            {"left": "exchange", "operation": "in_range", "right": exchanges},
             {"left": "type", "operation": "equal", "right": "stock"},
             {"left": "typespecs", "operation": "has_none_of", "right": ["preferred", "warrant", "right", "unit"]},
-            {"left": "close", "operation": "greater", "right": 1.0},
-            {"left": "market_cap_basic", "operation": "greater", "right": 50000000},
+            {"left": "close", "operation": "greater", "right": min_close},
+            {"left": "market_cap_basic", "operation": "greater", "right": min_mcap},
         ],
         "options": {"lang": "en"},
-        "markets": ["america"],
+        "markets": [market],
         "symbols": {"query": {"types": []}, "tickers": []},
         "columns": ["name", "description", "exchange", "market_cap_basic", "sector"],
         "sort": {"sortBy": "market_cap_basic", "sortOrder": "desc"},
@@ -85,51 +100,65 @@ def fetch_us_stock_metadata() -> pd.DataFrame:
     }
     resp = requests.post(url, json=payload, headers=headers, timeout=30)
     resp.raise_for_status()
+
     rows = []
     for item in resp.json().get("data", []):
         d = item.get("d", [])
         if len(d) < 5:
             continue
         sym, desc, exch, mcap, sec = d[0], d[1], d[2], d[3], d[4]
-        if not sym or "." in sym or "/" in sym:
-            # Convert BRK.B -> BRK-B for Yahoo Finance compatibility
-            yf_sym = sym.replace(".", "-") if sym else ""
-        else:
-            yf_sym = sym
-        if not yf_sym or mcap is None:
+        if not sym or mcap is None:
             continue
+
+        if market == "india":
+            # Map NSE -> SYMBOL.NS, BSE -> SYMBOL.BO for Yahoo Finance
+            clean_sym = sym.replace("_", "-")
+            yf_sym = f"{clean_sym}.NS" if exch == "NSE" else f"{clean_sym}.BO"
+            # Market cap in INR Crores (1 Cr = 1e7)
+            mcap_display = round(float(mcap) / 1e7, 2)
+        else:
+            yf_sym = sym.replace(".", "-") if ("." in sym or "/" in sym) else sym
+            # Market cap in USD Billions (1 B = 1e9)
+            mcap_display = round(float(mcap) / 1e9, 2)
+
         rows.append({
             "symbol": sym,
             "yf_symbol": yf_sym,
             "name": desc or sym,
             "exchange": exch,
-            "marketcap": float(mcap),
-            "marketcapname": classify_market_cap(float(mcap)),
+            "marketcap": mcap_display,
+            "marketcapname": classify_market_cap(float(mcap), market),
             "sector": normalize_sector(sec),
+            "_exch_prio": 0 if exch == "NSE" else 1,
         })
-    df = pd.DataFrame(rows).drop_duplicates(subset=["symbol"])
-    print(f"Loaded {len(df)} US common stocks across NYSE, NASDAQ, AMEX.")
+
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+
+    if market == "india":
+        # Prefer NSE listing when a company trades on both NSE and BSE to avoid duplicates
+        df = df.sort_values(["_exch_prio", "marketcap"], ascending=[True, False])
+        df = df.drop_duplicates(subset=["symbol"], keep="first")
+    else:
+        df = df.drop_duplicates(subset=["symbol"], keep="first")
+
+    df = df.drop(columns=["_exch_prio"])
+    print(f"[{market.upper()}] Loaded {len(df)} common stocks.")
     return df
 
 
 def compute_wilders_rsi_matrix(close_matrix: np.ndarray, period: int = 14) -> np.ndarray:
-    """
-    Exact Wilder's RSI matching TradingView ta.rsi(close, 14):
-    - Initializes average gain/loss with the simple moving average of the first `period` changes.
-    - Updates exponentially with alpha = 1 / period.
-    close_matrix shape: (num_bars, num_tickers)
-    Returns rsi_matrix of same shape with NaN where insufficient history exists.
-    """
+    """Exact Wilder's RSI matching TradingView ta.rsi(close, 14)."""
     n_bars, n_tickers = close_matrix.shape
     rsi = np.full((n_bars, n_tickers), np.nan, dtype=np.float64)
     if n_bars <= period:
         return rsi
 
-    deltas = np.diff(close_matrix, axis=0)  # shape: (n_bars - 1, n_tickers)
+    deltas = np.diff(close_matrix, axis=0)
     gains = np.where(deltas > 0, deltas, 0.0)
     losses = np.where(deltas < 0, -deltas, 0.0)
 
-    # Track valid non-NaN streaks per ticker
     valid = ~np.isnan(deltas)
     gains = np.where(valid, gains, 0.0)
     losses = np.where(valid, losses, 0.0)
@@ -142,7 +171,6 @@ def compute_wilders_rsi_matrix(close_matrix: np.ndarray, period: int = 14) -> np
 
     for i in range(n_bars - 1):
         v = valid[i]
-        # Reset streak if NaN encountered before initialization
         not_init = np.isnan(avg_gain)
         reset_mask = (~v) & not_init
         streak[reset_mask] = 0
@@ -154,13 +182,11 @@ def compute_wilders_rsi_matrix(close_matrix: np.ndarray, period: int = 14) -> np
         sum_gain[inc_mask] += gains[i, inc_mask]
         sum_loss[inc_mask] += losses[i, inc_mask]
 
-        # Initialize on bar == period
         init_now = (streak == period) & not_init
         if np.any(init_now):
             avg_gain[init_now] = sum_gain[init_now] / period
             avg_loss[init_now] = sum_loss[init_now] / period
 
-        # Update already initialized tickers (for bars after initialization)
         upd_mask = v & (~not_init) & (~init_now)
         if np.any(upd_mask):
             avg_gain[upd_mask] = (avg_gain[upd_mask] * (period - 1) + gains[i, upd_mask]) / period
@@ -184,7 +210,7 @@ def download_all_closes(yf_symbols: list[str], batch_size: int = 250) -> pd.Data
     total = len(yf_symbols)
     for start in range(0, total, batch_size):
         batch = yf_symbols[start : start + batch_size]
-        print(f"Downloading batch {start + 1}..{min(start + batch_size, total)} of {total}...")
+        print(f"  Downloading batch {start + 1}..{min(start + batch_size, total)} of {total}...")
         try:
             raw = yf.download(
                 tickers=batch,
@@ -202,7 +228,7 @@ def download_all_closes(yf_symbols: list[str], batch_size: int = 250) -> pd.Data
                 closes = raw[["Close"]].rename(columns={"Close": batch[0]})
             all_chunks.append(closes)
         except Exception as exc:
-            print(f"Batch {start} warning: {exc}")
+            print(f"  Batch {start} warning: {exc}")
         time.sleep(0.6)
 
     if not all_chunks:
@@ -210,6 +236,7 @@ def download_all_closes(yf_symbols: list[str], batch_size: int = 250) -> pd.Data
 
     combined = pd.concat(all_chunks, axis=1)
     combined = combined.loc[:, ~combined.columns.duplicated()]
+    combined = combined.dropna(axis=1, how="all")
     combined.index = pd.to_datetime(combined.index).tz_localize(None)
     combined = combined.sort_index()
     return combined
@@ -224,14 +251,13 @@ def extract_scan_events(
     cutoff_date: pd.Timestamp,
     prefix: str,
 ) -> dict:
-    """Evaluates the 3 RSI conditions across all historical bars >= cutoff_date."""
     scans = {
         f"{prefix}_35_55": [],
         f"{prefix}_gt_55": [],
         f"{prefix}_lt_35": [],
     }
 
-    n_bars, n_tickers = rsi_mat.shape
+    n_bars, _ = rsi_mat.shape
     for b in range(1, n_bars):
         dt = dates[b]
         if dt < cutoff_date:
@@ -245,11 +271,8 @@ def extract_scan_events(
 
         valid = (~np.isnan(curr)) & (~np.isnan(prev)) & (~np.isnan(px))
 
-        # 1. Crossed above 35 & < 55
         m_35_55 = valid & (prev <= 35.0) & (curr > 35.0) & (curr < 55.0)
-        # 2. Crossed above 55
         m_gt_55 = valid & (prev <= 55.0) & (curr > 55.0)
-        # 3. Less than 35
         m_lt_35 = valid & (curr < 35.0)
 
         for scan_key, mask in [
@@ -269,7 +292,7 @@ def extract_scan_events(
                     "symbol": meta["symbol"],
                     "name": meta["name"],
                     "exchange": meta["exchange"],
-                    "marketcap": round(meta["marketcap"] / 1e9, 2),
+                    "marketcap": meta["marketcap"],
                     "marketcapname": meta["marketcapname"],
                     "sector": meta["sector"],
                     "close": round(float(px[idx]), 2),
@@ -279,28 +302,28 @@ def extract_scan_events(
     return scans
 
 
-def main():
-    meta_df = fetch_us_stock_metadata()
-    meta_lookup = {row["yf_symbol"]: row.to_dict() for _, row in meta_df.iterrows()}
+def run_market(market: str, output_file: str):
+    meta_df = fetch_stock_metadata(market)
+    if meta_df.empty:
+        print(f"[{market.upper()}] No stocks found, skipping.")
+        return
 
+    meta_lookup = {row["yf_symbol"]: row.to_dict() for _, row in meta_df.iterrows()}
     daily_closes = download_all_closes(meta_df["yf_symbol"].tolist(), batch_size=250)
-    # Forward-fill tiny single-day exchange gaps up to 2 days, then align
     daily_closes = daily_closes.ffill(limit=2)
 
     tickers = list(daily_closes.columns)
     daily_mat = daily_closes.to_numpy(dtype=np.float64)
     daily_rsi = compute_wilders_rsi_matrix(daily_mat, period=14)
 
-    # Weekly Friday close resample for exact weekly 14-RSI
     weekly_closes = daily_closes.resample("W-FRI").last().dropna(how="all")
     weekly_mat = weekly_closes.to_numpy(dtype=np.float64)
     weekly_rsi = compute_wilders_rsi_matrix(weekly_mat, period=14)
 
-    # Keep last 9 months (~275 calendar days) of historical signals
     latest_dt = daily_closes.index[-1]
     cutoff_dt = latest_dt - pd.DateOffset(months=9)
 
-    print(f"Computing historical signals from {cutoff_dt.strftime('%Y-%m-%d')} to {latest_dt.strftime('%Y-%m-%d')}...")
+    print(f"[{market.upper()}] Computing signals from {cutoff_dt.strftime('%Y-%m-%d')} to {latest_dt.strftime('%Y-%m-%d')}...")
     daily_scans = extract_scan_events(
         daily_closes.index, tickers, daily_mat, daily_rsi, meta_lookup, cutoff_dt, "daily"
     )
@@ -309,6 +332,8 @@ def main():
     )
 
     output = {
+        "market": market,
+        "currency": "INR" if market == "india" else "USD",
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "as_of": latest_dt.strftime("%d-%m-%Y"),
         "universe_count": len(tickers),
@@ -316,13 +341,21 @@ def main():
     }
 
     for k, v in output["scans"].items():
-        print(f"  {k}: {len(v)} historical matches")
+        print(f"  [{market.upper()}] {k}: {len(v)} historical matches")
 
-    with open("history.json", "w", encoding="utf-8") as f:
-        json.dump(output, f, separators=(",", ":"))
+    serialized = json.dumps(output, separators=(",", ":"))
+    with open(output_file, "w", encoding="utf-8") as f:
+        f.write(serialized)
 
-    size_mb = len(json.dumps(output, separators=(",", ":"))) / (1024 * 1024)
-    print(f"Saved history.json ({size_mb:.2f} MB) successfully.")
+    print(f"[{market.upper()}] Saved {output_file} ({len(serialized) / (1024 * 1024):.2f} MB) successfully.")
+
+
+def main():
+    targets = sys.argv[1:] if len(sys.argv) > 1 else ["america", "india"]
+    if "america" in targets:
+        run_market("america", "history.json")
+    if "india" in targets:
+        run_market("india", "history_india.json")
 
 
 if __name__ == "__main__":
