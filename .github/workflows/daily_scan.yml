@@ -1,24 +1,32 @@
-name: Update My Screener US & India RSI History
+name: Update My Screener 15Y R2 Parquet
 
 on:
   workflow_dispatch:
     inputs:
       market:
-        description: 'Market to update (india, america, or both)'
+        description: 'Market to update'
         required: false
-        default: 'both'
+        default: 'all'
         type: choice
         options:
-          - both
+          - all
           - india
           - america
-
-permissions:
-  contents: write
+      full_rebuild:
+        description: 'Force full 16-year rebuild (first run auto-bootstraps)'
+        required: false
+        default: false
+        type: boolean
 
 jobs:
-  build-history:
+  sync-r2:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+      R2_BUCKET_NAME: ${{ secrets.R2_BUCKET_NAME }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -31,25 +39,18 @@ jobs:
       - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install yfinance pandas numpy requests
+          pip install yfinance pandas numpy pyarrow boto3 requests
 
-      - name: Run 14-RSI historical scanner
+      - name: Sync 15-Year OHLCV Parquet to Cloudflare R2
         run: |
-          if [ "${{ inputs.market }}" = "america" ] || [ "${{ inputs.market }}" = "india" ]; then
-            python update_history.py ${{ inputs.market }}
-          else
-            python update_history.py
+          FLAG=""
+          if [ "${{ inputs.full_rebuild }}" = "true" ]; then
+            FLAG="--full"
           fi
-
-      - name: Commit and push updated history files
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add history.json history_india.json
-          if git diff --staged --quiet; then
-            echo "No changes to history files"
+          if [ "${{ inputs.market }}" = "india" ]; then
+            python sync_r2_parquet.py india $FLAG
+          elif [ "${{ inputs.market }}" = "america" ]; then
+            python sync_r2_parquet.py america $FLAG
           else
-            git commit -m "Update ${{ inputs.market || 'both' }} 14-RSI history ($(date -u +'%Y-%m-%d'))"
-            git pull --rebase origin main
-            git push
+            python sync_r2_parquet.py america india $FLAG
           fi
