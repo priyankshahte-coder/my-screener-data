@@ -1,12 +1,17 @@
 name: Update My Screener US & India RSI History
 
 on:
-  schedule:
-    # Mon-Fri 11:30 UTC (5:00 PM IST, after NSE/BSE close)
-    - cron: '30 11 * * 1-5'
-    # Mon-Fri 22:15 UTC (5:15 PM EST, after US market close)
-    - cron: '15 22 * * 1-5'
   workflow_dispatch:
+    inputs:
+      market:
+        description: 'Market to update (india, america, or both)'
+        required: false
+        default: 'both'
+        type: choice
+        options:
+          - both
+          - india
+          - america
 
 permissions:
   contents: write
@@ -28,8 +33,13 @@ jobs:
           pip install --upgrade pip
           pip install yfinance pandas numpy requests
 
-      - name: Run US & India 14-RSI historical scanner
-        run: python update_history.py
+      - name: Run 14-RSI historical scanner
+        run: |
+          if [ "${{ inputs.market }}" = "america" ] || [ "${{ inputs.market }}" = "india" ]; then
+            python update_history.py ${{ inputs.market }}
+          else
+            python update_history.py
+          fi
 
       - name: Commit and push updated history files
         run: |
@@ -39,6 +49,7 @@ jobs:
           if git diff --staged --quiet; then
             echo "No changes to history files"
           else
-            git commit -m "Update US & India 14-RSI history ($(date -u +'%Y-%m-%d'))"
+            git commit -m "Update ${{ inputs.market || 'both' }} 14-RSI history ($(date -u +'%Y-%m-%d'))"
+            git pull --rebase origin main
             git push
           fi
